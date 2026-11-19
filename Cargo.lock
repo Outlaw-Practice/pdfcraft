@@ -1365,13 +1365,13 @@ dependencies = [
 [[package]]
 name = "craft-pdf"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=8e03cd016d42032b867fef6bad86bc69bf2c1920#8e03cd016d42032b867fef6bad86bc69bf2c1920"
+source = "git+https://github.com/Outlaw-Practice/craft-libs?rev=4f634ebdc871c76b33ed90b6b358a05716d93fc1#4f634ebdc871c76b33ed90b6b358a05716d93fc1"
 dependencies = [
  "aes",
  "chrono",
  "craft-stream-codecs",
  "flate2",
- "hayro-syntax",
+ "hayro-syntax 0.7.2 (git+https://github.com/Outlaw-Practice/craft-libs?rev=4f634ebdc871c76b33ed90b6b358a05716d93fc1)",
  "js-sys",
  "md-5 0.11.0",
  "sha2 0.11.1",
@@ -1459,11 +1459,11 @@ dependencies = [
 [[package]]
 name = "craft-stream-codecs"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=8e03cd016d42032b867fef6bad86bc69bf2c1920#8e03cd016d42032b867fef6bad86bc69bf2c1920"
+source = "git+https://github.com/Outlaw-Practice/craft-libs?rev=4f634ebdc871c76b33ed90b6b358a05716d93fc1#4f634ebdc871c76b33ed90b6b358a05716d93fc1"
 dependencies = [
  "fax",
  "hayro-ccitt",
- "hayro-jbig2 0.3.0 (git+https://github.com/storytold/craft-libs?rev=8e03cd016d42032b867fef6bad86bc69bf2c1920)",
+ "hayro-jbig2 0.3.0 (git+https://github.com/Outlaw-Practice/craft-libs?rev=4f634ebdc871c76b33ed90b6b358a05716d93fc1)",
  "thiserror 2.0.21",
 ]
 
@@ -3020,7 +3020,7 @@ version = "0.7.0"
 dependencies = [
  "bitflags 2.13.2",
  "hayro-cmap",
- "hayro-syntax",
+ "hayro-syntax 0.7.2",
  "kurbo 0.13.1",
  "moxcms",
  "phf 0.13.1",
@@ -3042,7 +3042,7 @@ dependencies = [
 [[package]]
 name = "hayro-jbig2"
 version = "0.3.0"
-source = "git+https://github.com/storytold/craft-libs?rev=8e03cd016d42032b867fef6bad86bc69bf2c1920#8e03cd016d42032b867fef6bad86bc69bf2c1920"
+source = "git+https://github.com/Outlaw-Practice/craft-libs?rev=4f634ebdc871c76b33ed90b6b358a05716d93fc1#4f634ebdc871c76b33ed90b6b358a05716d93fc1"
 dependencies = [
  "hayro-ccitt",
 ]
@@ -3069,6 +3069,19 @@ dependencies = [
  "hayro-jbig2 0.3.0",
  "hayro-jpeg2000",
  "memchr",
+ "rustc-hash 2.1.3",
+ "smallvec",
+ "stringprep",
+ "zune-jpeg",
+]
+
+[[package]]
+name = "hayro-syntax"
+version = "0.7.2"
+source = "git+https://github.com/Outlaw-Practice/craft-libs?rev=4f634ebdc871c76b33ed90b6b358a05716d93fc1#4f634ebdc871c76b33ed90b6b358a05716d93fc1"
+dependencies = [
+ "hayro-jbig2 0.3.0 (git+https://github.com/Outlaw-Practice/craft-libs?rev=4f634ebdc871c76b33ed90b6b358a05716d93fc1)",
+ "hayro-jpeg2000",
  "rustc-hash 2.1.3",
  "smallvec",
  "stringprep",
@@ -4635,7 +4648,7 @@ dependencies = [
 name = "pdfcraft-annot"
 version = "0.21.1"
 dependencies = [
- "hayro-syntax",
+ "hayro-syntax 0.7.2",
  "pdfcraft-cos",
  "pdfcraft-fonts",
  "pdfcraft-geom",
@@ -4705,7 +4718,7 @@ name = "pdfcraft-content"
 version = "0.21.1"
 dependencies = [
  "craft-pdf",
- "hayro-syntax",
+ "hayro-syntax 0.7.2",
 ]
 
 [[package]]
@@ -4713,7 +4726,7 @@ name = "pdfcraft-cos"
 version = "0.21.1"
 dependencies = [
  "craft-pdf",
- "hayro-syntax",
+ "hayro-syntax 0.7.2",
  "pdfcraft-crypt",
  "pdfcraft-filters",
  "pdfcraft-oracle",
@@ -4731,7 +4744,7 @@ dependencies = [
  "craft-tiff",
  "encoding_rs",
  "hayro-ccitt",
- "hayro-syntax",
+ "hayro-syntax 0.7.2",
  "image",
  "pdfcraft-cos",
  "pdfcraft-filters",
@@ -4754,7 +4767,7 @@ dependencies = [
 name = "pdfcraft-edit"
 version = "0.21.1"
 dependencies = [
- "hayro-syntax",
+ "hayro-syntax 0.7.2",
  "icu_segmenter",
  "kurbo 0.13.1",
  "pdfcraft-annot",
@@ -4850,7 +4863,7 @@ dependencies = [
 name = "pdfcraft-forms"
 version = "0.21.1"
 dependencies = [
- "hayro-syntax",
+ "hayro-syntax 0.7.2",
  "pdfcraft-content",
  "pdfcraft-cos",
  "pdfcraft-fonts",
@@ -4942,7 +4955,7 @@ version = "0.21.1"
 name = "pdfcraft-organize"
 version = "0.21.1"
 dependencies = [
- "hayro-syntax",
+ "hayro-syntax 0.7.2",
  "pdfcraft-content",
  "pdfcraft-cos",
  "pdfcraft-oracle",
@@ -5029,7 +5042,7 @@ dependencies = [
  "flate2",
  "getrandom 0.4.3",
  "hayro",
- "hayro-syntax",
+ "hayro-syntax 0.7.2",
  "kurbo 0.13.1",
  "log",
  "lopdf",
@@ -9235,6 +9248,38 @@ dependencies = [
  "syn 3.0.6",
  "winnow",
 ]
+
+[[patch.unused]]
+name = "connector-aws"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "connector-sdk"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "core-auth"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "core-db"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "core-http"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "core-types"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "payrix"
+version = "0.3.0"
+
+[[patch.unused]]
+name = "payrix-macros"
+version = "0.1.0"
 
 [[patch.unused]]
 name = "egui_demo_lib"
