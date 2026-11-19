@@ -1,0 +1,16 @@
+[package]
+name = "pdfcraft-sign-graphic"
+description = "Visual signature graphics (drawn, typed or image) from pdfcraft-sign's graphic.rs, without the signing code"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+pdfcraft-annot = { workspace = true }
+pdfcraft-cos = { workspace = true }
+thiserror = { workspace = true }

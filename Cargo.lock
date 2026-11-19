@@ -5099,6 +5099,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pdfcraft-sign-graphic"
+version = "0.21.1"
+dependencies = [
+ "pdfcraft-annot",
+ "pdfcraft-cos",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "pdfcraft-testkit"
 version = "0.21.1"
 
