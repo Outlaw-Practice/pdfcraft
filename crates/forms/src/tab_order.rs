@@ -111,6 +111,7 @@ fn right_to_left(doc: &Document) -> bool {
 
 /// Set the tab order of pages (0-based).
 pub fn set_tab_order(doc: &mut Document, pages: &[usize], order: TabOrder) -> Result<(), FormError> {
+    crate::read::require_complete(doc)?;
     let refs = page_refs(doc);
     for &p in pages {
         let r = *refs.get(p).ok_or_else(|| FormError::Invalid(format!("page {} does not exist", p + 1)))?;
@@ -136,6 +137,7 @@ pub fn tab_orders(doc: &Document) -> Vec<TabOrder> {
 /// annotation order (`/Tabs` removed) and its widgets are reordered in `/Annots`; other
 /// annotations keep their places.
 pub fn move_in_tab_order(doc: &mut Document, name: &str, earlier: bool) -> Result<(), FormError> {
+    crate::read::require_complete(doc)?;
     let all = fields(doc);
     if !all.iter().any(|f| f.name == name) {
         return Err(FormError::NoSuchField(name.into()));

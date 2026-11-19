@@ -5,7 +5,10 @@ use super::{DecodeBudget, Dict, Document, Field, FieldKind, ObjRef, Object, PdfS
 const MAX_LAYER_STATE: usize = 1024;
 
 /// A push button's mouse-up action (`/A`, or `/AA /U`, on the field or its widget).
-fn button_action(doc: &Document, d: &Dict, widgets: &[ObjRef], scripts: &mut DecodeBudget) -> Option<af::ButtonAction> {
+///
+/// `unread` is set when the action is a script the budget refused (the button then reads as having
+/// no action, which is not the same as having none).
+fn button_action(doc: &Document, d: &Dict, widgets: &[ObjRef], scripts: &mut DecodeBudget, unread: &mut bool) -> Option<af::ButtonAction> {
     // A button PdfCraft generated for an XFA image field (`/PCXfaImage true`, no PDF action):
     // clicking it picks a picture, as `buttonImportIcon()` does.
     if matches!(d.get(b"PCXfaImage").map(|o| doc.resolve(o)).as_deref(), Some(Object::Bool(true))) {
@@ -65,7 +68,11 @@ fn button_action(doc: &Document, d: &Dict, widgets: &[ObjRef], scripts: &mut Dec
             let preserve_rb = !a.get(b"PreserveRB").is_some_and(|p| matches!(&*doc.resolve(p), Object::Bool(false)));
             af::ButtonAction::SetLayers { changes, preserve_rb }
         }
-        b"JavaScript" => af::button_script(&script(doc, &action, scripts)?),
+        b"JavaScript" => {
+            let (js, refused) = script_read(doc, &action, scripts);
+            *unread |= refused;
+            af::button_script(&js?)
+        }
         _ => return None,
     })
 }
@@ -156,18 +163,29 @@ pub(crate) fn script_budget() -> DecodeBudget {
 /// The JavaScript of an action dictionary (`/JS` string or stream). A stream is decoded against
 /// `budget`, and is `None` once it is spent.
 pub(crate) fn script(doc: &Document, action: &Object, budget: &mut DecodeBudget) -> Option<String> {
+    script_read(doc, action, budget).0
+}
+
+/// [`script`], also saying whether the script was refused (a stream the budget would not pay for,
+/// or one that won't decode): `None` is then not "no script". Fork addition.
+pub(crate) fn script_read(doc: &Document, action: &Object, budget: &mut DecodeBudget) -> (Option<String>, bool) {
     let a = doc.resolve(action);
-    let js = a.as_dict()?.get(b"JS")?.clone();
+    let Some(js) = a.as_dict().and_then(|d| d.get(b"JS")).cloned() else { return (None, false) };
     match &*doc.resolve(&js) {
-        Object::String(s) => Some(s.to_text()),
-        Object::Stream(s) => budget.decode(s).ok().map(|b| String::from_utf8_lossy(&b).into_owned()),
-        _ => None,
+        Object::String(s) => (Some(s.to_text()), false),
+        Object::Stream(s) => match budget.decode(s) {
+            Ok(b) => (Some(String::from_utf8_lossy(&b).into_owned()), false),
+            Err(_) => (None, !s.raw.is_empty()),
+        },
+        _ => (None, false),
     }
 }
 
 /// A field's format/keystroke, validate and calculate scripts (field dictionary, or its only
 /// widget's when the field has none).
-fn actions_of(doc: &Document, d: &Dict, widgets: &[ObjRef], scripts: &mut DecodeBudget) -> af::Actions {
+///
+/// The flag is true when a script was refused (see [`script_read`]), so `Actions` is missing it.
+fn actions_of(doc: &Document, d: &Dict, widgets: &[ObjRef], scripts: &mut DecodeBudget) -> (af::Actions, bool) {
     let aa = d.get(b"AA").map(|a| doc.resolve(a)).and_then(|a| a.as_dict().cloned()).or_else(|| {
         (widgets.len() == 1)
             .then(|| doc.get(widgets[0]))
@@ -179,8 +197,13 @@ fn actions_of(doc: &Document, d: &Dict, widgets: &[ObjRef], scripts: &mut Decode
         xfa_date: matches!(d.get(b"PCXfaDate").map(|o| doc.resolve(o)).as_deref(), Some(Object::Bool(true))),
         ..af::Actions::default()
     };
-    let Some(aa) = aa else { return out };
-    let mut js = |k: &[u8]| aa.get(k).and_then(|a| script(doc, a, scripts));
+    let Some(aa) = aa else { return (out, false) };
+    let mut unread = false;
+    let mut js = |k: &[u8]| {
+        let (text, refused) = aa.get(k).map_or((None, false), |a| script_read(doc, a, scripts));
+        unread |= refused;
+        text
+    };
     if let Some(f) = js(b"F") {
         match af::parse_format(&f) {
             Some(fm) => out.format = fm,
@@ -225,7 +248,7 @@ fn actions_of(doc: &Document, d: &Dict, widgets: &[ObjRef], scripts: &mut Decode
             None => {}
         }
     }
-    out
+    (out, unread)
 }
 
 /// Text streams of field values (`/V`, `/DV`) one reading of the form may decode in all, however
@@ -234,12 +257,107 @@ pub(crate) const MAX_VALUE_BYTES: usize = 64 << 20;
 
 /// A field's value or default value (`/V`, `/DV`). A text stream is decoded against `budget`, and
 /// reads as no value once it is spent, as one that won't decode does.
-fn values_of(doc: &Document, o: Option<&Object>, budget: &mut DecodeBudget) -> Vec<String> {
-    let Some(o) = o else { return Vec::new() };
+///
+/// The flag is true when any of it was refused (the budget spent, or a stream that won't decode):
+/// what is returned is then not the value, and must not be taken for an empty one.
+fn values_of(doc: &Document, o: Option<&Object>, budget: &mut DecodeBudget) -> (Vec<String>, bool) {
+    let Some(o) = o else { return (Vec::new(), false) };
     match &*doc.resolve(o) {
-        Object::Array(a) => a.iter().filter_map(|x| text_of(&doc.resolve(x))).collect(),
-        Object::Stream(s) => budget.decode(s).ok().map(|b| PdfString::literal(b).to_text()).into_iter().collect(),
-        other => text_of(other).filter(|s| s != "Off" && !s.is_empty()).into_iter().collect(),
+        Object::Array(a) => {
+            let mut unread = false;
+            let out = a
+                .iter()
+                .filter_map(|x| match charged(&doc.resolve(x), budget) {
+                    Charged::Text(t) => Some(t),
+                    Charged::Refused => {
+                        unread = true;
+                        None
+                    }
+                    Charged::NotText => None,
+                })
+                .collect();
+            (out, unread)
+        }
+        Object::Stream(s) => match budget.decode(s) {
+            Ok(b) => (vec![PdfString::literal(b).to_text()], false),
+            Err(_) => (Vec::new(), !s.raw.is_empty()),
+        },
+        other => match charged(other, budget) {
+            Charged::Text(t) => (Some(t).filter(|s| s != "Off" && !s.is_empty()).into_iter().collect(), false),
+            Charged::Refused => (Vec::new(), true),
+            Charged::NotText => (Vec::new(), false),
+        },
+    }
+}
+
+/// What [`charged`] made of an object.
+enum Charged {
+    Text(String),
+    /// A string or name the budget would not pay for. Not an empty text.
+    Refused,
+    /// Not a string or name, or text that won't make.
+    NotText,
+}
+
+/// [`text_of`] for a string or name, charged to `budget` by its size in the file before the text is
+/// made, so many fields that name one large string object read it within one allowance, as streams
+/// do.
+fn charged(o: &Object, budget: &mut DecodeBudget) -> Charged {
+    let size = match o {
+        Object::String(s) => s.bytes.len(),
+        Object::Name(n) => n.len(),
+        _ => return Charged::NotText,
+    };
+    if budget.charge_bytes(size).is_err() {
+        return Charged::Refused;
+    }
+    text_of(o).map_or(Charged::NotText, Charged::Text)
+}
+
+/// A field's `/Opt` entries as (export value, label), each string charged to `budget`. The flag is
+/// true when an entry was refused (the budget spent): the list is then missing it, which is not the
+/// same as the field having fewer options. An entry that is not text is dropped, as before.
+fn options_of(doc: &Document, d: &Dict, budget: &mut DecodeBudget) -> (Vec<(String, String)>, bool) {
+    let entries = d.get(b"Opt").map(|o| doc.resolve(o)).and_then(|o| o.as_array().cloned()).unwrap_or_default();
+    let mut out = Vec::new();
+    let mut unread = false;
+    for o in &entries {
+        let pair = match &*doc.resolve(o) {
+            Object::Array(pair) if pair.len() >= 2 => match charged(&doc.resolve(&pair[0]), budget) {
+                Charged::Text(export) => match charged(&doc.resolve(&pair[1]), budget) {
+                    Charged::Text(label) => Some((export, label)),
+                    Charged::Refused => {
+                        unread = true;
+                        None
+                    }
+                    Charged::NotText => None,
+                },
+                Charged::Refused => {
+                    unread = true;
+                    None
+                }
+                Charged::NotText => None,
+            },
+            // The export value and the label are two copies of one string, each charged.
+            other => match charged(other, budget) {
+                Charged::Text(t) if budget.charge_bytes(t.len()).is_ok() => Some((t.clone(), t)),
+                Charged::Text(_) | Charged::Refused => {
+                    unread = true;
+                    None
+                }
+                Charged::NotText => None,
+            },
+        };
+        out.extend(pair);
+    }
+    (out, unread)
+}
+
+/// [`charged`] for a place where a refusal and an absence read the same way (a tooltip).
+fn charged_text(o: &Object, budget: &mut DecodeBudget) -> Option<String> {
+    match charged(o, budget) {
+        Charged::Text(t) => Some(t),
+        _ => None,
     }
 }
 
@@ -404,6 +522,28 @@ pub struct Fields {
     pub items: Vec<Field>,
     /// How many fields were reachable only through page annotations.
     pub adopted_page_fields: usize,
+    /// Fork addition: how many fields the reading left out because their name or `/DA` would not fit
+    /// the names budget (a field whose name or appearance a parent refused counts once for the
+    /// parent). Nonzero means `items` is not the whole form: a name missing from it may be a field
+    /// this reading refused, so nothing that writes from the list may treat it as absent.
+    pub omitted: usize,
+}
+
+/// Whether `doc`'s fields were all read. False when [`Fields::omitted`] is nonzero.
+pub fn fields_complete(doc: &Document) -> bool {
+    fields_with_adopted(doc).omitted == 0
+}
+
+/// Fork addition: the guard at the top of every public function that writes to the document.
+/// Refuses with [`crate::FormError::Incomplete`] when the reading left fields out. The reading is
+/// the one the writer is about to use (the last one on this thread is reused), so this costs no
+/// extra walk.
+pub(crate) fn require_complete(doc: &Document) -> Result<(), crate::FormError> {
+    let omitted = fields_with_adopted(doc).omitted;
+    if omitted > 0 {
+        return Err(crate::FormError::Incomplete { omitted });
+    }
+    Ok(())
 }
 
 /// Read all terminal fields and the page-only adoption count in one enumeration.
@@ -425,8 +565,7 @@ pub fn fields_with_adopted(doc: &Document) -> Fields {
     if let Some(fields) = kept {
         return fields;
     }
-    let (items, adopted_page_fields) = enumerate(doc);
-    let fields = Fields { items, adopted_page_fields };
+    let fields = enumerate_full(doc);
     // Not kept (the thread is ending, or the slot is in use) costs only a later walk.
     let _ = LAST_READING.try_with(|last| {
         if let Ok(mut last) = last.try_borrow_mut() {
@@ -452,7 +591,13 @@ pub fn form_reads_on_this_thread() -> usize {
     FORM_READS.try_with(std::cell::Cell::get).unwrap_or(0)
 }
 
+#[cfg(test)]
 pub(crate) fn enumerate(doc: &Document) -> (Vec<Field>, usize) {
+    let f = enumerate_full(doc);
+    (f.items, f.adopted_page_fields)
+}
+
+fn enumerate_full(doc: &Document) -> Fields {
     let _ = FORM_READS.try_with(|n| n.set(n.get().saturating_add(1)));
     let af = acroform(doc);
     let mut page_of = std::collections::HashMap::new();
@@ -498,6 +643,8 @@ pub(crate) fn enumerate(doc: &Document) -> (Vec<Field>, usize) {
         by_parent,
         scripts: script_budget(),
         values: DecodeBudget::new(MAX_VALUE_BYTES, 0),
+        names: DecodeBudget::new(MAX_VALUE_BYTES, 0),
+        omitted: 0,
     };
     for r in listed_roots {
         // A `/Fields` entry that is a nameless kid of a field `/Fields` doesn't list is read
@@ -519,7 +666,7 @@ pub(crate) fn enumerate(doc: &Document) -> (Vec<Field>, usize) {
     adopt_page_fields(doc, &pages, &base, &page_of, &mut seen, &mut out);
     let adopted = out.len() - listed;
     rank_tabs(doc, &pages, &annot_index, &mut out);
-    (out, adopted)
+    Fields { items: out, adopted_page_fields: adopted, omitted: seen.omitted }
 }
 
 /// Widget annotations no `/Fields` entry reaches are adopted as fields, as Acrobat and the
@@ -592,6 +739,11 @@ struct Seen {
     by_parent: std::collections::HashMap<ObjRef, Vec<ObjRef>>,
     scripts: DecodeBudget,
     values: DecodeBudget,
+    /// Fork addition: what field names and `/DA` strings (with their inherited copies) may hold in all,
+    /// apart from `values`, so a spent value budget does not drop fields.
+    names: DecodeBudget,
+    /// Fork addition: fields left out because the names budget refused their name or `/DA`.
+    omitted: usize,
 }
 
 /// The field a page widget `r` names as its `/Parent`, when `r` is a widget and not a field of its
@@ -631,8 +783,15 @@ fn walk(
     let obj = doc.get(r);
     let Some(d) = obj.as_dict() else { return };
     let mut inh = parent.clone();
-    if let Some(t) = d.get(b"T").and_then(|o| text_of(&doc.resolve(o))) {
-        inh.name = if inh.name.is_empty() { t } else { format!("{}.{t}", inh.name) };
+    // Fork addition: a name or appearance string is charged to the value budget as values are, and
+    // a field whose name or `/DA` it would not pay for is not read (not read with an empty name).
+    match d.get(b"T").map(|o| charged(&doc.resolve(o), &mut seen.names)) {
+        Some(Charged::Text(t)) => inh.name = if inh.name.is_empty() { t } else { format!("{}.{t}", inh.name) },
+        Some(Charged::Refused) => {
+            seen.omitted += 1;
+            return;
+        }
+        Some(Charged::NotText) | None => {}
     }
     if let Some(ft) = d.name(b"FT") {
         inh.ft = Some(ft.to_vec());
@@ -645,8 +804,13 @@ fn walk(
             *slot = Some(v.clone());
         }
     }
-    if let Some(da) = d.get(b"DA").and_then(|o| text_of(&doc.resolve(o))) {
-        inh.da = Some(da);
+    match d.get(b"DA").map(|o| charged(&doc.resolve(o), &mut seen.names)) {
+        Some(Charged::Text(da)) => inh.da = Some(da),
+        Some(Charged::Refused) => {
+            seen.omitted += 1;
+            return;
+        }
+        Some(Charged::NotText) | None => {}
     }
     if let Some(q) = d.get(b"Q").and_then(|o| doc.resolve(o).as_int()) {
         inh.q = Some(q);
@@ -702,6 +866,12 @@ fn walk(
         Some(b"Sig") => FieldKind::Signature,
         _ => return,
     };
+    // The name and `/DA` this field holds are copies of what its ancestors wrote (each kid of one
+    // parent holds its own): charged here, once per field, before anything is made from them.
+    if seen.names.charge_bytes(inh.name.len()).is_err() || seen.names.charge_bytes(inh.da.as_deref().map_or(0, str::len)).is_err() {
+        seen.omitted += 1;
+        return;
+    }
     // A child names its parent (ISO 32000-2 §12.7.4.1, Table 226): a page widget naming this field
     // is one of its widgets even when its `/Kids` leave it out, as MuPDF and PDFium read it.
     // A field's widgets are its widget kids. The field dictionary is its own widget only when it
@@ -715,9 +885,9 @@ fn walk(
         kids.into_iter().chain(seen.by_parent.get(&r).into_iter().flatten().copied()).collect()
     };
     let widget_refs: Vec<ObjRef> = widget_refs.into_iter().filter(|w| seen.widgets.insert(*w)).collect();
-    let actions = actions_of(doc, d, &widget_refs, &mut seen.scripts);
+    let (actions, mut scripts_unread) = actions_of(doc, d, &widget_refs, &mut seen.scripts);
     let button = (inh.ft.as_deref() == Some(b"Btn") && inh.ff.unwrap_or(0) & flags::PUSH_BUTTON != 0)
-        .then(|| button_action(doc, d, &widget_refs, &mut seen.scripts))
+        .then(|| button_action(doc, d, &widget_refs, &mut seen.scripts, &mut scripts_unread))
         .flatten();
     let widgets = widget_refs
         .into_iter()
@@ -756,7 +926,11 @@ fn walk(
                     let action = aa.as_deref().and_then(Object::as_dict).and_then(|aa| aa.get(b"U")).or_else(|| wd.get(b"A"));
                     action
                         .filter(|a| doc.resolve(a).as_dict().and_then(|a| a.name(b"S")) == Some(b"JavaScript"))
-                        .and_then(|a| script(doc, a, &mut seen.scripts))
+                        .and_then(|a| {
+                            let (js, refused) = script_read(doc, a, &mut seen.scripts);
+                            scripts_unread |= refused;
+                            js
+                        })
                 } else {
                     None
                 },
@@ -766,22 +940,12 @@ fn walk(
             })
         })
         .collect();
-    let options = d
-        .get(b"Opt")
-        .map(|o| doc.resolve(o))
-        .and_then(|o| o.as_array().cloned())
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|o| match &*doc.resolve(o) {
-            Object::Array(pair) if pair.len() >= 2 => Some((text_of(&doc.resolve(&pair[0]))?, text_of(&doc.resolve(&pair[1]))?)),
-            other => text_of(other).map(|t| (t.clone(), t)),
-        })
-        .collect::<Vec<(String, String)>>();
-    let mut value = values_of(doc, inh.v.as_ref(), &mut seen.values);
+    let (options, options_unread) = options_of(doc, d, &mut seen.values);
+    let (mut value, value_unread) = values_of(doc, inh.v.as_ref(), &mut seen.values);
     // A list box without MultiSelect selects one option: "if clear, at most one item shall be
     // selected" (ISO 32000-2 Table 233). Given an array /V or /DV anyway, it holds the first
     // value only, and shows and resets to it; the file keeps its entries until the field is filled.
-    let mut default = values_of(doc, inh.dv.as_ref(), &mut seen.values);
+    let (mut default, default_unread) = values_of(doc, inh.dv.as_ref(), &mut seen.values);
     let single = kind == FieldKind::List && ff & flags::MULTI_SELECT == 0;
     let single_value_is_array = single && inh.v.as_ref().is_some_and(|v| doc.resolve(v).as_array().is_some());
     if single {
@@ -801,6 +965,10 @@ fn walk(
         kind,
         value,
         default,
+        value_unread,
+        default_unread,
+        options_unread,
+        scripts_unread,
         flags: ff,
         max_len: inh.max_len,
         options,
@@ -808,7 +976,7 @@ fn walk(
         single_value_is_array,
         da: inh.da.clone().unwrap_or_else(|| "/Helv 0 Tf 0 g".into()),
         quadding: inh.q.unwrap_or(0),
-        tooltip: d.get(b"TU").and_then(|o| text_of(&doc.resolve(o))),
+        tooltip: d.get(b"TU").and_then(|o| charged_text(&doc.resolve(o), &mut seen.values)),
         widgets,
         actions,
         button,

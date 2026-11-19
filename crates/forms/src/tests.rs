@@ -1115,8 +1115,12 @@ fn japanese_choices_use_the_unicode_cid_font() {
     set_value(&mut doc, "era", &FieldValue::Text("令".into())).unwrap();
     set_value(&mut doc, "address", &FieldValue::Text("日本語のテキスト入力欄です".into())).unwrap();
     // An Identity-H subset can't be addressed by Unicode: Helvetica stands in, and can't draw 令.
-    // The value is kept, drawn as `??`, marked, and other viewers are asked to redraw the form.
-    set_value(&mut doc, "subset", &FieldValue::Text("令和".into())).unwrap();
+    // Setting it is refused (C-M4). A value another program stored is kept, drawn as `??`, marked,
+    // and other viewers are asked to redraw the form.
+    assert!(matches!(set_value(&mut doc, "subset", &FieldValue::Text("令和".into())), Err(FormError::Unrenderable { ch: '令', .. })));
+    let subset = field(&fields(&doc), "subset").obj;
+    doc.update_dict(subset, |d| d.set(b"V".to_vec(), PdfString::text("令和"))).unwrap();
+    redraw_field(&mut doc, "subset").unwrap();
     let doc = reopen(&doc);
     let all = fields(&doc);
     assert_eq!(field(&all, "era").value, ["令"]);
@@ -1174,22 +1178,31 @@ fn text_a_field_font_cannot_hold_is_kept_marked_and_redrawn_elsewhere() {
         let mark = doc.get(w.obj).as_dict().and_then(pdfcraft_fonts::undrawn_mark);
         (String::from_utf8_lossy(&s.decoded().unwrap()).into_owned(), mark)
     };
-    // A WinAnsi field: the Chinese value is kept and marked; Helvetica draws `?` for it.
+    // A WinAnsi field: setting the Chinese value is refused (C-M4), so nothing is stored or drawn.
     assert!(!need_appearances(&doc));
-    set_value(&mut doc, "name", &FieldValue::Text("签名 Ada".into())).unwrap();
-    assert_eq!(field(&fields(&doc), "name").value, ["签名 Ada"]);
+    let refused = |doc: &mut Document, name: &str, text: &str| set_value(doc, name, &FieldValue::Text(text.into()));
+    assert!(matches!(refused(&mut doc, "name", "签名 Ada"), Err(FormError::Unrenderable { ch: '签', .. })));
+    assert_eq!(field(&fields(&doc), "name").value, ["Ada"]);
+    assert!(!need_appearances(&doc));
+    // A choice whose label Helvetica can't draw, the same way.
+    assert!(matches!(refused(&mut doc, "city", "北N京"), Err(FormError::Unrenderable { ch: '北', .. })));
+    // A UCS-2 CMap holds 签, so nothing is marked, but not a character beyond U+FFFF.
+    set_value(&mut doc, "cn", &FieldValue::Text("签名".into())).unwrap();
+    assert_eq!(shown(&doc, "cn").1, None);
+    assert!(matches!(refused(&mut doc, "cn", "𠀋"), Err(FormError::Unrenderable { ch: '𠀋', .. })));
+    assert_eq!(field(&fields(&doc), "cn").value, ["签名"]);
+    // Values another program stored are kept, drawn with `?`, marked, and other viewers are asked
+    // to redraw the form, as Acrobat keeps them.
+    for (name, text) in [("name", "签名 Ada"), ("city", "北N京"), ("cn", "𠀋")] {
+        let obj = field(&fields(&doc), name).obj;
+        doc.update_dict(obj, |d| d.set(b"V".to_vec(), PdfString::text(text))).unwrap();
+        redraw_field(&mut doc, name).unwrap();
+    }
     let (ap, mark) = shown(&doc, "name");
     assert!(ap.contains("(?? Ada) Tj"), "{ap}");
     assert_eq!(mark, Some('签'));
     assert!(need_appearances(&doc), "other viewers are asked to redraw the form");
-    // A choice whose label Helvetica can't draw, the same way.
-    set_value(&mut doc, "city", &FieldValue::Text("北N京".into())).unwrap();
     assert_eq!(shown(&doc, "city").1, Some('北'));
-    // A UCS-2 CMap holds 签, so nothing is marked, but not a character beyond U+FFFF.
-    set_value(&mut doc, "cn", &FieldValue::Text("签名".into())).unwrap();
-    assert_eq!(shown(&doc, "cn").1, None);
-    set_value(&mut doc, "cn", &FieldValue::Text("𠀋".into())).unwrap();
-    assert_eq!(field(&fields(&doc), "cn").value, ["𠀋"]);
     assert_eq!(shown(&doc, "cn").1, Some('𠀋'));
     let mut undrawn = undrawn_fields(&doc);
     undrawn.sort();
@@ -1276,7 +1289,11 @@ fn a_pdfa_form_keeps_the_value_without_asking_viewers_to_redraw() {
     ];
     let mut doc = document(&objs);
     assert!(declares_pdfa(&doc));
-    set_value(&mut doc, "name", &FieldValue::Text("张三".into())).unwrap();
+    // A set is refused (C-M4); a value another program stored is drawn, marked, and kept.
+    assert!(matches!(set_value(&mut doc, "name", &FieldValue::Text("张三".into())), Err(FormError::Unrenderable { .. })));
+    let name = field(&fields(&doc), "name").clone();
+    doc.update_dict(name.obj, |d| d.set(b"V".to_vec(), PdfString::text("张三"))).unwrap();
+    redraw_field(&mut doc, "name").unwrap();
     assert_eq!(field(&fields(&doc), "name").value, ["张三"]);
     assert_eq!(undrawn_fields(&doc), [("name".to_string(), '张')]);
     assert!(!need_appearances(&doc), "PDF/A forbids /NeedAppearances");
@@ -1303,6 +1320,23 @@ fn captions_and_redrawn_values_are_kept_and_marked() {
     doc.update_dict(name.obj, |d| d.set(b"V".to_vec(), PdfString::text("Ada"))).unwrap();
     redraw_field(&mut doc, "name").unwrap();
     assert!(!undrawn_fields(&doc).iter().any(|(n, _)| n == "name"));
+}
+
+/// Review finding C-M4: a value no font of the field draws (an emoji) is refused with a typed
+/// error before anything is written, not saved as `/V` with an appearance that says `?`.
+#[test]
+fn a_value_no_font_covers_is_refused_before_anything_is_written() {
+    let mut doc = fixture();
+    let before = doc.read_state();
+    let result = set_value(&mut doc, "name", &FieldValue::Text("Ada \u{1F600}".into()));
+    assert_eq!(result, Err(FormError::Unrenderable { field: "name".into(), ch: '\u{1F600}' }));
+    let all = fields(&doc);
+    assert_eq!(field(&all, "name").value, ["Ada"], "/V is unchanged");
+    assert!(before.matches(&doc), "the document was not touched");
+    assert!(!need_appearances(&doc));
+    // Text the font draws is still taken.
+    set_value(&mut doc, "name", &FieldValue::Text("Ada \u{e9}".into())).unwrap();
+    assert!(!ap(&doc, &field(&fields(&doc), "name").widgets[0]).contains('?'));
 }
 
 #[test]
@@ -3360,6 +3394,7 @@ fn detection_finds_blanks_rules_boxes_and_names_them() {
     let shapes = Shapes {
         boxes: vec![[56.0, 600.0, 68.0, 612.0], [50.0, 500.0, 300.0, 540.0], [40.0, 20.0, 560.0, 780.0]],
         rules: vec![[370.0, 699.0, 500.0, 699.0], [50.0, 748.0, 100.0, 748.0]],
+        ..Shapes::default()
     };
     let found = detect(&words, &shapes, &[], &["Comments".into()]);
     let names: Vec<(&str, &Kind)> = found.iter().map(|c| (c.name.as_str(), &c.kind)).collect();
@@ -3386,7 +3421,7 @@ fn detection_makes_a_row_of_touching_cells_one_comb_field() {
     let mut boxes: Vec<[f64; 4]> = row(5, 120.0, 200.0, 18.0, 22.0).collect();
     boxes.extend(row(10, 120.0, 100.0, 16.0, 20.0).rev());
     boxes.push([50.0, 40.0, 62.0, 52.0]);
-    let found = detect(&words, &Shapes { boxes, rules: Vec::new() }, &[], &[]);
+    let found = detect(&words, &Shapes { boxes, ..Shapes::default() }, &[], &[]);
     let got: Vec<(&str, &Kind, [f64; 4])> = found.iter().map(|c| (c.name.as_str(), &c.kind, c.rect)).collect();
     assert_eq!(
         got,
@@ -3401,7 +3436,7 @@ fn detection_makes_a_row_of_touching_cells_one_comb_field() {
     // different sizes.
     let apart = Shapes {
         boxes: vec![[50.0, 40.0, 62.0, 52.0], [66.0, 40.0, 78.0, 52.0], [80.0, 40.0, 92.0, 52.0], [92.0, 40.0, 102.0, 52.0]],
-        rules: Vec::new(),
+        ..Shapes::default()
     };
     let kinds: Vec<Kind> = detect(&[], &apart, &[], &[]).into_iter().map(|c| c.kind).collect();
     assert_eq!(kinds, [Kind::CheckBox, Kind::CheckBox, Kind::CheckBox, Kind::CheckBox]);
@@ -3412,7 +3447,7 @@ fn detection_makes_a_row_of_touching_cells_one_comb_field() {
         })
     };
     for (cw, ch) in [(24.0, 18.0), (28.0, 20.0)] {
-        let table = detect(&[], &Shapes { boxes: grid(cw, ch).collect(), rules: Vec::new() }, &[], &[]);
+        let table = detect(&[], &Shapes { boxes: grid(cw, ch).collect(), ..Shapes::default() }, &[], &[]);
         assert!(table.is_empty(), "{cw} x {ch}: {table:?}");
     }
 }
@@ -3448,7 +3483,7 @@ fn page_shapes_preserves_content_piece_boundaries() {
         assert_eq!(shapes, empty, "an unterminated comment hides the next piece's first line");
         assert_eq!(detect(&[], &shapes, &[], &[]), Vec::<Candidate>::new());
     }
-    let visible = Shapes { boxes: vec![[40.0, 120.0, 340.0, 150.0]], rules: vec![] };
+    let visible = Shapes { boxes: vec![[40.0, 120.0, 340.0, 150.0]], ..Shapes::default() };
     for ending in [b"% trailing\n".as_slice(), b"% trailing\r", b"% trailing\r\n"] {
         let shapes = read(&[ending, b"40 120 300 30 re S\n"]);
         assert_eq!(shapes, visible);
@@ -3457,7 +3492,7 @@ fn page_shapes_preserves_content_piece_boundaries() {
     assert_eq!(read(&[b"40 120", b"", b"300 30", b"re", b"S"]), visible);
     assert_eq!(
         read(&[b"q 2 0 0 2 0 0 cm 10 10", b"60 20 re", b"S Q 10 20 m 100 20 l S"]),
-        Shapes { boxes: vec![[20.0, 20.0, 140.0, 60.0]], rules: vec![[10.0, 20.0, 100.0, 20.0]] }
+        Shapes { boxes: vec![[20.0, 20.0, 140.0, 60.0]], rules: vec![[10.0, 20.0, 100.0, 20.0]], ..Shapes::default() }
     );
     assert_eq!(read(&[]), empty);
     assert_eq!(read(&[b""]), empty);
@@ -4714,6 +4749,235 @@ fn repeated_value_streams_share_one_decode_budget() {
     let read: usize = all.iter().flat_map(|f| f.value.iter().chain(&f.default)).map(String::len).sum();
     assert!(read > 0 && read <= crate::read::MAX_VALUE_BYTES, "{read} bytes of values");
     assert_eq!(all[0].value, ["x".repeat(1 << 20)], "the first field still reads its value");
+}
+
+/// Review finding C-H1: 160 fields whose `/V` and `/DV` name one indirect 1 MiB literal string, and
+/// whose `/Opt` repeats it, are read within the one value budget, as streams are. The test file
+/// holds the string once, so it is small; a reading that copied it into every field would hold
+/// 160 MiB of values and 160 MiB of options.
+#[test]
+fn repeated_literal_value_strings_share_one_budget() {
+    let fields_list: String = (0..160).map(|i| format!("{} 0 R ", i + 3)).collect();
+    let string = format!("({})", "x".repeat(1 << 20));
+    let mut objs = vec![format!("<< /Type /Catalog /AcroForm << /Fields [{fields_list}] >> >>"), string];
+    objs.extend((0..160).map(|i| format!("<< /FT /Ch /T (f{i}) /V 2 0 R /DV 2 0 R /Opt [2 0 R] >>")));
+    let all = fields(&document(&objs));
+    assert_eq!(all.len(), 160);
+    let read: usize = all
+        .iter()
+        .map(|f| f.value.iter().chain(&f.default).map(String::len).sum::<usize>() + f.options.iter().map(|(a, b)| a.len() + b.len()).sum::<usize>())
+        .sum();
+    assert!(read > 0 && read <= crate::read::MAX_VALUE_BYTES, "{read} bytes of values and options");
+    assert_eq!(all[0].value, ["x".repeat(1 << 20)], "the first field still reads its value");
+}
+
+/// Second review, finding 1, own `/DA`: 300 fields whose `/DA` is one indirect 1 MiB literal string
+/// hold `/DA` copies within the one value budget, not 300 MiB.
+#[test]
+fn repeated_own_appearance_strings_share_one_budget() {
+    let own: String = (0..300).map(|i| format!("{} 0 R ", i + 3)).collect();
+    let mut objs = vec![format!("<< /Type /Catalog /AcroForm << /Fields [{own}] >> >>"), format!("({})", "x".repeat(1 << 20))];
+    objs.extend((0..300).map(|i| format!("<< /FT /Tx /T (f{i}) /DA 2 0 R >>")));
+    let read = fields_with_adopted(&document(&objs));
+    let held: usize = read.items.iter().map(|f| f.da.len() + f.name.len()).sum();
+    assert!(held > 0 && held <= crate::read::MAX_VALUE_BYTES, "{held} bytes of appearance strings and names");
+    assert_eq!(read.items[0].da.len(), 1 << 20, "the first field still reads its /DA");
+    assert!(read.omitted > 0 && read.items.len() + read.omitted >= 300, "the budget ran out on own /DA: {} read, {} omitted", read.items.len(), read.omitted);
+}
+
+/// Second review, finding 1, inherited `/DA`, on its own: 300 kids that inherit one parent's 1 MiB
+/// `/DA` (no kid has a `/DA` of its own) hold the inherited copies within the one value budget, not
+/// 300 MiB.
+#[test]
+fn repeated_inherited_appearance_strings_share_one_budget() {
+    let kids: String = (0..300).map(|i| format!("{} 0 R ", i + 3)).collect();
+    let mut objs = vec!["<< /Type /Catalog /AcroForm << /Fields [2 0 R] >> >>".to_string(), format!("<< /T (p) /FT /Tx /DA ({}) /Kids [{kids}] >>", "y".repeat(1 << 20))];
+    objs.extend((0..300).map(|i| format!("<< /T (k{i}) /Parent 2 0 R >>")));
+    let doc = document(&objs);
+    assert!(objs[2..].iter().all(|o| !o.contains("/DA")), "no kid has a /DA of its own");
+    let read = fields_with_adopted(&doc);
+    let held: usize = read.items.iter().map(|f| f.da.len() + f.name.len()).sum();
+    assert!(held > 0 && held <= crate::read::MAX_VALUE_BYTES, "{held} bytes of inherited appearance strings and names");
+    assert_eq!(read.items[0].da.len(), 1 << 20, "the first kid still reads the inherited /DA");
+    assert!(read.items.len() < 300, "the inherited copies exhausted the budget: {} of 300 kids read", read.items.len());
+    assert_eq!(read.items.len() + read.omitted, 300, "every kid is read or counted as omitted");
+}
+
+/// Third review, finding 1: a small input, a calculated Total (a sum of the input and a later field)
+/// and then enough fields sharing one large `/DA` to spend the names budget. The last field, which
+/// the Total sums and which holds 5, is left out of the reading. Filling the input must leave the
+/// Total as it is, as a Total that could not read all its inputs is not recalculated.
+#[test]
+fn a_form_whose_fields_were_omitted_does_not_recalculate() {
+    let filler = 70;
+    let listed: String = (3..filler + 5).map(|i| format!("{i} 0 R ")).collect();
+    let late = filler + 5;
+    let mut objs = vec![
+        format!("<< /Type /Catalog /AcroForm << /Fields [{listed} {late} 0 R] /DA (/Helv 0 Tf 0 g) >> >>"),
+        format!("({})", "x".repeat(1 << 20)),
+        "<< /FT /Tx /T (small) /V (1) >>".into(),
+        r#"<< /FT /Tx /T (total) /V (999) /AA << /C << /S /JavaScript /JS (AFSimple_Calculate\("SUM", new Array\("small", "late"\)\);) >> >> >>"#.into(),
+    ];
+    objs.extend((0..filler).map(|i| format!("<< /FT /Tx /T (f{i}) /DA 2 0 R >>")));
+    objs.push("<< /FT /Tx /T (late) /V (5) >>".into());
+    let mut doc = document(&objs);
+    let read = fields_with_adopted(&doc);
+    assert!(read.omitted > 0 && !read.items.iter().any(|f| f.name == "late"), "{} omitted", read.omitted);
+    assert!(!fields_complete(&doc));
+    // Fifth round, finding 1: every writer refuses on an incomplete reading, so nothing is
+    // calculated, filled or reordered, and the Total stays as it was.
+    assert!(matches!(recalculate(&mut doc), Err(FormError::Incomplete { omitted }) if omitted > 0), "nothing is calculated from an incomplete reading");
+    assert!(matches!(set_value(&mut doc, "small", &FieldValue::Text("2".into())), Err(FormError::Incomplete { .. })));
+    let all = fields(&doc);
+    assert_eq!(field(&all, "small").value, ["1"]);
+    assert_eq!(field(&all, "total").value, ["999"], "the Total is left as it was");
+    assert!(matches!(set_calculation_order(&mut doc, &["total".to_string()]), Err(FormError::Incomplete { .. })), "/CO is not rewritten from a partial list");
+}
+
+/// Fifth review, finding 1: a readable `small` (object 3), enough fields sharing one large `/DA`
+/// to spend the names budget, and a twin `small` (the last object) with the same value, which the
+/// reading leaves out. Returns the document and the twin's object.
+fn form_with_an_omitted_twin() -> (Document, ObjRef) {
+    let filler = 70;
+    let listed: String = (3..filler + 5).map(|i| format!("{i} 0 R ")).collect();
+    let twin = filler + 4;
+    let mut objs = vec![
+        format!("<< /Type /Catalog /AcroForm << /Fields [{listed}] /DA (/Helv 0 Tf 0 g) >> >>"),
+        format!("({})", "x".repeat(1 << 20)),
+        "<< /FT /Tx /T (small) /V (1) >>".into(),
+    ];
+    objs.extend((0..filler).map(|i| format!("<< /FT /Tx /T (f{i}) /DA 2 0 R >>")));
+    objs.push("<< /FT /Tx /T (small) /V (1) >>".into());
+    let doc = document(&objs);
+    let read = fields_with_adopted(&doc);
+    assert!(read.omitted > 0, "the budget ran out: {} omitted", read.omitted);
+    assert_eq!(read.items.iter().filter(|f| f.name == "small").count(), 1, "the twin is left out of the reading");
+    (doc, ObjRef::new(twin as u32, 0))
+}
+
+fn stored_value(doc: &Document, obj: ObjRef) -> Option<String> {
+    doc.get(obj).as_dict().and_then(|d| d.get(b"V")).and_then(|v| v.as_string().map(PdfString::to_text))
+}
+
+fn document_bytes(doc: &Document) -> Vec<u8> {
+    pdfcraft_cos::write_full(doc, &SaveOptions::default()).expect("writes")
+}
+
+/// Fifth review, finding 1: filling `small` while its twin is omitted from the reading would leave
+/// two values for one field. Both writers refuse, and neither `/V` changes.
+#[test]
+fn filling_a_field_whose_twin_was_omitted_is_refused() {
+    let (mut doc, twin) = form_with_an_omitted_twin();
+    let first = ObjRef::new(3, 0);
+    let before = document_bytes(&doc);
+    let result = set_value(&mut doc, "small", &FieldValue::Text("2".into()));
+    assert!(matches!(result, Err(FormError::Incomplete { omitted }) if omitted > 0), "{result:?}");
+    assert_eq!(stored_value(&doc, first).as_deref(), Some("1"));
+    assert_eq!(stored_value(&doc, twin).as_deref(), Some("1"));
+    let batch = set_values(&mut doc, &[("small".to_string(), FieldValue::Text("2".into()))]);
+    assert!(matches!(batch, Err(FormError::Incomplete { omitted }) if omitted > 0), "{batch:?}");
+    assert_eq!(stored_value(&doc, first).as_deref(), Some("1"));
+    assert_eq!(stored_value(&doc, twin).as_deref(), Some("1"));
+    assert_eq!(document_bytes(&doc), before, "the document is unchanged");
+    // Reading stays allowed.
+    assert!(fields(&doc).iter().any(|f| f.name == "small"));
+}
+
+/// Every public function of the crate that writes to the document refuses an incomplete reading
+/// with `Incomplete` before it changes anything. The list is in FORK.md.
+#[test]
+fn every_writing_function_refuses_an_incomplete_form() {
+    let (mut doc, _) = form_with_an_omitted_twin();
+    let before = document_bytes(&doc);
+    let text = FieldValue::Text("2".into());
+    let props = FieldProps { name: Some("renamed".into()), ..FieldProps::default() };
+    let change = FieldChange { name: "small".into(), value: Some(vec!["2".into()]), ..FieldChange::default() };
+    let image = ObjRef::new(2, 0);
+    let mut results: Vec<(&str, Result<(), FormError>)> = Vec::new();
+    results.push(("set_value", set_value(&mut doc, "small", &text)));
+    results.push(("set_value_with", set_value_with(&mut doc, "small", &text, &mut NoScripts)));
+    results.push(("set_values", set_values(&mut doc, &[("small".to_string(), text.clone())]).map(|_| ())));
+    results.push(("recalculate", recalculate(&mut doc).map(|_| ())));
+    results.push(("recalculate_with", recalculate_with(&mut doc, &mut NoScripts).map(|_| ())));
+    results.push(("reset", reset(&mut doc, None).map(|_| ())));
+    results.push(("reset_with_counts", reset_with_counts(&mut doc, None).map(|_| ())));
+    results.push(("reset_with_scripts", reset_with_scripts(&mut doc, None, &mut NoScripts).map(|_| ())));
+    results.push(("reset_with_formatting", reset_with_formatting(&mut doc, None, &mut NoScripts, false).map(|_| ())));
+    results.push(("restore_password_values", restore_password_values(&mut doc, &[("small".to_string(), "2".to_string())])));
+    results.push(("clear_password_values", clear_password_values(&mut doc).map(|_| ())));
+    results.push(("set_calculation_order", set_calculation_order(&mut doc, &["small".to_string()])));
+    results.push(("set_field_actions", set_field_actions(&mut doc, "small", &[(Trigger::MouseUp, FieldAction::Named("Print".into()))])));
+    results.push(("apply_script_changes", apply_script_changes(&mut doc, &[change], &mut NoScripts)));
+    results.push(("set_document_script", set_document_script(&mut doc, "init", Some("1;"))));
+    results.push(("set_field_script", set_field_script(&mut doc, "small", "Calculate", Some("1;"))));
+    results.push(("set_tab_order", set_tab_order(&mut doc, &[0], TabOrder::Row)));
+    results.push(("move_in_tab_order", move_in_tab_order(&mut doc, "small", true)));
+    results.push(("set_props", set_props(&mut doc, "small", &props).map(|_| ())));
+    results.push(("redraw_field", redraw_field(&mut doc, "small")));
+    results.push(("redraw_fields", redraw_fields(&mut doc, |_, _| true)));
+    results.push(("set_button_icon", set_button_icon(&mut doc, "small", image, (1, 1))));
+    results.push(("set_button_icon_target", set_button_icon_target(&mut doc, "small", None, image, (1, 1))));
+    results.push(("add_field", add_field(&mut doc, 0, [40.0, 600.0, 200.0, 630.0], &NewField::Text { multiline: false }, Some("new")).map(|_| ())));
+    results.push(("delete_field", delete_field(&mut doc, "small")));
+    results.push(("delete_field_object", delete_field_object(&mut doc, ObjRef::new(3, 0))));
+    results.push(("delete_widget", delete_widget(&mut doc, "small", 0)));
+    results.push(("duplicate_field", duplicate_field(&mut doc, "small", &[0]).map(|_| ())));
+    assert_eq!(results.len(), 28, "every public writing function is called");
+    for (name, result) in &results {
+        assert!(matches!(result, Err(FormError::Incomplete { omitted }) if *omitted > 0), "{name}: {result:?}");
+    }
+    assert_eq!(document_bytes(&doc), before, "no refused call changed the document");
+}
+
+/// Second review, finding 2: about 70 fields typed in, all with one 1 MiB literal `/DV`. The budget
+/// runs out partway, and a field whose default was not read is left as it is by Clear form (and
+/// says so), not cleared as if its default were empty.
+#[test]
+fn clear_form_keeps_a_field_whose_literal_default_was_not_read() {
+    let n = 70;
+    let fields_list: String = (0..n).map(|i| format!("{} 0 R ", i + 3)).collect();
+    let mut objs = vec![format!("<< /Type /Catalog /AcroForm << /Fields [{fields_list}] >> >>"), format!("({})", "d".repeat(1 << 20))];
+    objs.extend((0..n).map(|i| format!("<< /FT /Tx /T (f{i}) /V (typed) /DV 2 0 R >>")));
+    let mut doc = document(&objs);
+    let all = fields(&doc);
+    assert!(!default_value_known(&doc, &all[n - 1]), "the last default was not read, so it is unknown");
+    assert!(default_value_known(&doc, &all[0]));
+    reset(&mut doc, None).unwrap();
+    let values: Vec<String> = (0..n)
+        .map(|i| {
+            let field = doc.get(ObjRef::new(i as u32 + 3, 0));
+            field.as_dict().and_then(|d| d.get(b"V")).and_then(|v| v.as_string().map(PdfString::to_text)).unwrap_or_default()
+        })
+        .collect();
+    assert!(values.iter().all(|v| !v.is_empty()), "no field is emptied");
+    assert_eq!(values[0], "d".repeat(1 << 20));
+    assert_eq!(values[n - 1], "typed", "the field whose default was not read keeps its value");
+}
+
+/// Second review, finding 3: two text fields named `name`, the first in a font that draws 签 (a
+/// UCS-2 CMap) and the second in Helvetica. The value is refused for the second, before the first
+/// is written.
+#[test]
+fn a_value_a_same_name_twin_cannot_draw_is_refused_before_anything_is_written() {
+    let objs: Vec<String> = vec![
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm 4 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 600 800] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /Annots [7 0 R 8 0 R] >>".into(),
+        "<< /Fields [7 0 R 8 0 R] /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv 5 0 R /CN 6 0 R >> >> >>".into(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
+        "<< /Type /Font /Subtype /Type0 /BaseFont /STSong-Light /Encoding /UniGB-UCS2-H /DescendantFonts [<< /Type /Font /Subtype /CIDFontType0 /BaseFont /STSong-Light /CIDSystemInfo << /Registry (Adobe) /Ordering (GB1) /Supplement 4 >> >>] >>".into(),
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /DA (/CN 10 Tf 0 g) /Rect [50 700 200 715] /P 3 0 R >>".into(),
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /DA (/Helv 10 Tf 0 g) /Rect [50 600 200 615] /P 3 0 R >>".into(),
+    ];
+    let mut doc = document(&objs);
+    let before = doc.read_state();
+    let result = set_value(&mut doc, "name", &FieldValue::Text("签名".into()));
+    assert_eq!(result, Err(FormError::Unrenderable { field: "name".into(), ch: '签' }));
+    assert!(before.matches(&doc), "the document was not touched");
+    // The same call through the batch API refuses the same way.
+    let results = set_values(&mut doc, &[("name".into(), FieldValue::Text("签名".into()))]).unwrap();
+    assert_eq!(results, [Err(FormError::Unrenderable { field: "name".into(), ch: '签' })]);
+    assert!(before.matches(&doc));
 }
 
 /// Clear form leaves a field as it is when its default is a stream the value budget didn't reach:
@@ -7563,4 +7827,77 @@ fn page_scripts_are_the_pages_own_then_each_annotations_in_order() {
     let got: Vec<(Option<&str>, &str)> = close.iter().map(|s| (s.field.as_deref(), s.script.trim())).collect();
     assert_eq!(got, [(None, "close()"), (Some("anim"), "stop();")], "a URI action is not a script");
     assert!(page_scripts(&doc, 1, PageEvent::Open).is_empty(), "no such page");
+}
+
+/// Third round, `/Opt`: 100 choice fields whose `/Opt` is one indirect 1 MiB string. The budget
+/// runs out partway; a field whose option was refused says so (`options_unread`) rather than
+/// reading as one with fewer options, and setting it is refused before anything is written.
+#[test]
+fn a_field_whose_options_were_not_read_refuses_to_be_set() {
+    let n = 100;
+    let fields_list: String = (0..n).map(|i| format!("{} 0 R ", i + 3)).collect();
+    let mut objs = vec![format!("<< /Type /Catalog /AcroForm << /Fields [{fields_list}] >> >>"), format!("({})", "o".repeat(1 << 20))];
+    objs.extend((0..n).map(|i| format!("<< /FT /Ch /Ff 262144 /T (f{i}) /Opt [2 0 R] >>")));
+    let mut doc = document(&objs);
+    let all = fields(&doc);
+    assert_eq!(all.len(), n);
+    assert!(!all[0].options_unread, "the first field's option was read");
+    let last = &all[n - 1];
+    assert!(last.options_unread, "the last field's option was refused, not absent");
+    assert!(last.options.is_empty());
+    let before = doc.read_state();
+    let result = set_value(&mut doc, &last.name, &FieldValue::Text("anything".into()));
+    assert_eq!(result, Err(FormError::Unread { field: last.name.clone(), what: "options" }));
+    assert!(before.matches(&doc), "the document was not touched");
+    let results = set_values(&mut doc, &[(last.name.clone(), FieldValue::Text("anything".into()))]).unwrap();
+    assert_eq!(results, [Err(FormError::Unread { field: last.name.clone(), what: "options" })]);
+    assert!(before.matches(&doc));
+}
+
+/// Third round, scripts: 100 text fields whose Calculate action names one indirect 1 MiB script
+/// stream. The script budget runs out partway; a field whose script was refused says so
+/// (`scripts_unread`) rather than reading as one with no script, and setting it is refused.
+#[test]
+fn a_field_whose_scripts_were_not_read_refuses_to_be_set() {
+    let n = 100;
+    let fields_list: String = (0..n).map(|i| format!("{} 0 R ", i + 4)).collect();
+    let mut objs = vec![
+        format!("<< /Type /Catalog /AcroForm << /Fields [{fields_list}] >> >>"),
+        "<< /S /JavaScript /JS 3 0 R >>".into(),
+        raw_stream(&"x".repeat(1 << 20)),
+    ];
+    objs.extend((0..n).map(|i| format!("<< /FT /Tx /T (f{i}) /AA << /C 2 0 R >> >>")));
+    let mut doc = document(&objs);
+    let all = fields(&doc);
+    assert_eq!(all.len(), n);
+    assert!(!all[0].scripts_unread, "the first field's script was read");
+    let last = &all[n - 1];
+    assert!(last.scripts_unread, "the last field's script was refused, not absent");
+    assert!(last.actions.scripts.calculate.is_none());
+    let before = doc.read_state();
+    let result = set_value(&mut doc, &last.name, &FieldValue::Text("anything".into()));
+    assert_eq!(result, Err(FormError::Unread { field: last.name.clone(), what: "scripts" }));
+    assert!(before.matches(&doc), "the document was not touched");
+    let results = set_values(&mut doc, &[(last.name.clone(), FieldValue::Text("anything".into()))]).unwrap();
+    assert_eq!(results, [Err(FormError::Unread { field: last.name.clone(), what: "scripts" })]);
+    assert!(before.matches(&doc));
+}
+
+/// Third round, `detect.rs`: a page whose content the budget would not pay for reads as shapes
+/// flagged `unread`, not as a page with fewer shapes, and detection proposes nothing from them.
+#[test]
+fn page_shapes_say_when_a_content_stream_was_not_read() {
+    let piece = format!("%{}\n10 10 200 30 re S\n", "x".repeat(1 << 20));
+    let doc = document(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 600 800] >>".into(),
+        format!("<< /Type /Page /Parent 2 0 R /Contents [{}] >>", "4 0 R ".repeat(10)),
+        raw_stream(&piece),
+    ]);
+    assert!(!crate::detect::page_shapes(&doc, 0).unread, "one page's allowance reads them all");
+    let mut budget = DecodeBudget::new(4 << 20, 0);
+    let shapes = crate::detect::shapes_within(&doc, 0, &mut budget);
+    assert!(!shapes.boxes.is_empty());
+    assert!(shapes.unread, "the pieces past the budget were refused, not empty");
+    assert_eq!(crate::detect::detect(&[], &shapes, &[], &[]), Vec::new(), "nothing is proposed from a partly read page");
 }

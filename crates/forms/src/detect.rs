@@ -23,6 +23,10 @@ pub struct Word {
 pub struct Shapes {
     pub boxes: Vec<[f64; 4]>,
     pub rules: Vec<[f64; 4]>,
+    /// Fork addition: a content stream of the page was not read (the budget was spent, or it would
+    /// not decode), so the shapes are not all of the page's. Not the same as a page with fewer
+    /// shapes: [`detect`] proposes nothing from them.
+    pub unread: bool,
 }
 
 /// What detection proposes.
@@ -201,7 +205,15 @@ pub(crate) fn shapes_within(doc: &Document, page: usize, budget: &mut DecodeBudg
     let mut pieces = Vec::new();
     for o in list {
         if let Object::Stream(s) = &*doc.resolve(&o) {
-            pieces.push(budget.decode(s).unwrap_or_default());
+            // A piece the budget refuses (or that won't decode) is not an empty piece: the shapes
+            // are then flagged, as detection can't tell what the piece drew.
+            match budget.decode(s) {
+                Ok(piece) => pieces.push(piece),
+                Err(_) => {
+                    out.unread |= !s.raw.is_empty();
+                    pieces.push(Vec::new());
+                }
+            }
         }
     }
     let mut ctm = Matrix::IDENTITY;
@@ -428,8 +440,14 @@ fn combs(boxes: &[[f64; 4]]) -> Vec<([f64; 4], usize)> {
 
 /// Propose fields for a page. `existing` are the page's widget rectangles (no candidate
 /// overlaps them); names are unique against `taken`.
+///
+/// Shapes flagged [`Shapes::unread`] propose nothing: a partly read page would give partial combs
+/// and boxes, and the caller says the page could not be read from the flag.
 pub fn detect(words: &[Word], shapes: &Shapes, existing: &[[f64; 4]], taken: &[String]) -> Vec<Candidate> {
     let mut out: Vec<Candidate> = Vec::new();
+    if shapes.unread {
+        return out;
+    }
     let overlaps = |a: [f64; 4], b: [f64; 4]| a[0] < b[2] - 1.0 && b[0] < a[2] - 1.0 && a[1] < b[3] - 1.0 && b[1] < a[3] - 1.0;
     let push = |kind: Kind, rect: [f64; 4], label: String, out: &mut Vec<Candidate>| {
         if existing.iter().chain(out.iter().map(|c| &c.rect)).any(|e| overlaps(*e, rect)) {

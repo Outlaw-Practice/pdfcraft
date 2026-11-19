@@ -307,6 +307,7 @@ pub(super) fn da_string(font: FieldFont, size: f64, c: [f64; 3]) -> String {
 /// (`pdfcraft_fonts::UNDRAWN_MARK`) and other viewers are asked to redraw the form (see
 /// `ask_viewers_to_redraw`), as when a value is set.
 pub fn redraw_field(doc: &mut Document, name: &str) -> Result<(), FormError> {
+    crate::read::require_complete(doc)?;
     redraw_widgets(doc, name, None)
 }
 
@@ -335,6 +336,7 @@ pub(super) fn redraw_widgets_target(doc: &mut Document, name: &str, object: Opti
 /// which grows with the square of the field count (a laid out XFA form with a thousand rows holds
 /// thousands of fields). A failure names the field it stopped at.
 pub fn redraw_fields(doc: &mut Document, mut keep: impl FnMut(&Document, &Field) -> bool) -> Result<(), FormError> {
+    crate::read::require_complete(doc)?;
     for f in fields(doc) {
         if keep(doc, &f) {
             redraw_widgets_of(doc, &f, None).map_err(|e| FormError::Invalid(format!("{}: {e}", f.name)))?;
@@ -484,6 +486,7 @@ pub fn set_button_icon(doc: &mut Document, name: &str, image: ObjRef, px: (u32, 
 
 /// Give the exact field its image without changing another field with the same name.
 pub fn set_button_icon_target(doc: &mut Document, name: &str, object: Option<ObjRef>, image: ObjRef, px: (u32, u32)) -> Result<(), FormError> {
+    crate::read::require_complete(doc)?;
     let f = fields(doc)
         .into_iter()
         .find(|f| f.name == name && object.is_none_or(|obj| f.obj == obj))

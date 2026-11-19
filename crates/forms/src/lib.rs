@@ -43,7 +43,7 @@ mod values;
 pub use appearances::{FieldAppearanceCache, declares_pdfa, need_appearances, undrawn_fields, with_field_appearances, with_field_appearances_cached};
 pub(crate) use read::page_refs;
 pub use read::selected_options;
-pub use read::{Fields, acroform, adopted_page_fields, fields, fields_with_adopted, form_reads_on_this_thread};
+pub use read::{Fields, acroform, adopted_page_fields, fields, fields_complete, fields_with_adopted, form_reads_on_this_thread};
 #[cfg(test)]
 use read::{MAX_SCRIPT_BYTES, PageWalk, enumerate, form_reads_on_this_thread as form_reads};
 use read::{first_by_export, qualified_name, script, script_budget};
@@ -74,6 +74,21 @@ pub enum FormError {
     /// checked before any of the field's scripts run.
     #[error("{0}")]
     Format(String),
+    /// Fork addition (see FORK.md): no font of the field draws `ch`, so the saved appearance would
+    /// show `?` where `/V` keeps the character. Refused before anything is written.
+    #[error("{field:?} can't take this text: no font of the field draws {ch:?}, and the saved appearance would show a question mark")]
+    Unrenderable { field: String, ch: char },
+    /// Fork addition (see FORK.md): part of the field was not read because the reading's budget was
+    /// spent (or a stream would not decode), so what is known of it may not be all of it. Refused
+    /// before anything is written; reading and showing the field stay allowed.
+    #[error("{field:?} can't be edited: its {what} could not be read within the limits for reading a form")]
+    Unread { field: String, what: &'static str },
+    /// Fork addition (see FORK.md): the reading of the form's fields left `omitted` fields out (their
+    /// name or `/DA` did not fit the names budget), so a name missing from it may be a field that
+    /// exists, and a write could leave a same-name twin or a calculation behind. Every function that
+    /// writes refuses before anything is written; reading stays allowed.
+    #[error("the form can't be edited: {omitted} of its fields could not be read within the limits for reading a form")]
+    Incomplete { omitted: usize },
     #[error("{0}")]
     Cos(#[from] pdfcraft_cos::CosError),
 }
@@ -161,6 +176,20 @@ pub struct Field {
     /// selected export values.
     pub value: Vec<String>,
     pub default: Vec<String>,
+    /// Fork addition: the value (`/V`) was not read, because the reading's value budget was spent
+    /// (or a stream would not decode). `value` is then empty or partial and says nothing about the
+    /// field: it is not an empty value.
+    pub value_unread: bool,
+    /// Fork addition: the default (`/DV`) was not read, as for [`Field::value_unread`]. A reset
+    /// leaves such a field as it is.
+    pub default_unread: bool,
+    /// Fork addition: an `/Opt` entry was not read (the budget was spent), so `options` is missing
+    /// some, which is not the same as the field having fewer. Setting the field is refused.
+    pub options_unread: bool,
+    /// Fork addition: a Format, Keystroke, Validate or Calculate script of the field (or a button
+    /// or mouse-up script) was not read, so [`Field::actions`] is missing it, which is not the same
+    /// as the field having none. Setting the field is refused.
+    pub scripts_unread: bool,
     pub flags: u32,
     pub max_len: Option<usize>,
     /// Choice options: (export value, display text).

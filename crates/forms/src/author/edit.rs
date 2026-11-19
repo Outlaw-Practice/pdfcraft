@@ -111,6 +111,7 @@ fn calculate_action(c: &crate::af::Calculate) -> Option<Object> {
 
 /// Change a field's properties (General and Options tabs) and redraw it.
 pub fn set_props(doc: &mut Document, name: &str, props: &FieldProps) -> Result<String, FormError> {
+    crate::read::require_complete(doc)?;
     set_props_target(doc, name, None, props)
 }
 

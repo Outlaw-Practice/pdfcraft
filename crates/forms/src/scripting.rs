@@ -461,6 +461,7 @@ fn js_color(values: &[String]) -> Result<Option<[f64; 3]>, FormError> {
 /// Apply what a button or console script changed (values, read-only, required, visibility),
 /// then recalculate.
 pub fn apply_script_changes(doc: &mut Document, changes: &[FieldChange], scripts: &mut dyn Scripts) -> Result<(), FormError> {
+    crate::read::require_complete(doc)?;
     apply_changes(doc, changes, "", None, scripts)?;
     // Acrobat's automatic calculation is driven by value changes. A keypad caption,
     // position or visibility update must not execute every calculated field again.
@@ -695,6 +696,7 @@ fn javascript(doc: &Document, action: &Object, budget: &mut pdfcraft_cos::Decode
 
 /// Add (or replace) a document-level JavaScript named `name`.
 pub fn set_document_script(doc: &mut Document, name: &str, js: Option<&str>) -> Result<(), FormError> {
+    crate::read::require_complete(doc)?;
     let root = doc.root().ok_or(FormError::NoForm)?;
     let cat = doc.get(root).as_dict().cloned().unwrap_or_default();
     let mut names = cat.get(b"Names").map(|n| doc.resolve(n)).and_then(|n| n.as_dict().cloned()).unwrap_or_default();
@@ -735,6 +737,7 @@ pub fn set_document_script(doc: &mut Document, name: &str, js: Option<&str>) -> 
 /// `keystroke`, `format`, `validate`, `calculate` (the field's `/AA` K, F, V, C) or `mouse_up`
 /// (its widgets' `/A`). Calculated fields join the calculation order (`/CO`).
 pub fn set_field_script(doc: &mut Document, name: &str, event: &str, js: Option<&str>) -> Result<(), FormError> {
+    crate::read::require_complete(doc)?;
     let all = fields(doc);
     let f = all.iter().find(|f| f.name == name).ok_or_else(|| FormError::NoSuchField(name.into()))?;
     set_script_of(doc, f, event, js)

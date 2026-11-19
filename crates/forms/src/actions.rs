@@ -101,7 +101,13 @@ fn read(doc: &Document, o: &Object, pages: &[pdfcraft_cos::ObjRef], scripts: &mu
     let a = doc.resolve(o);
     let d = a.as_dict()?;
     Some(match d.name(b"S")? {
-        b"JavaScript" => FieldAction::JavaScript(crate::script(doc, o, scripts).unwrap_or_default()),
+        b"JavaScript" => match crate::read::script_read(doc, o, scripts) {
+            (Some(js), _) => FieldAction::JavaScript(js),
+            // Fork addition: a script the budget refused is not an empty script. It reads as an
+            // action of another kind, which `set_field_actions` leaves as it is.
+            (None, true) => FieldAction::Other("JavaScript (not read: too large to read within the limits)".into()),
+            (None, false) => FieldAction::JavaScript(String::new()),
+        },
         b"URI" => FieldAction::Uri(d.get(b"URI").and_then(|u| doc.resolve(u).as_string().map(|s| s.to_text())).unwrap_or_default()),
         b"ResetForm" => FieldAction::Reset(d.get(b"Fields").map(|f| crate::read::action_fields(doc, f)).unwrap_or_default()),
         b"Named" => FieldAction::Named(d.name(b"N").map(|n| String::from_utf8_lossy(n).into_owned()).unwrap_or_default()),
@@ -316,6 +322,7 @@ fn replace_trigger(
 /// theirs. `Other` actions, and actions that read the same as before, are left as they are (with
 /// their chain and the keys this module doesn't read); a replaced action keeps its chain.
 pub fn set_field_actions(doc: &mut Document, name: &str, actions: &[(Trigger, FieldAction)]) -> Result<(), FormError> {
+    crate::read::require_complete(doc)?;
     let all = fields(doc);
     let f = all.iter().find(|f| f.name == name).ok_or_else(|| FormError::NoSuchField(name.into()))?.clone();
     let pages = crate::page_refs(doc);

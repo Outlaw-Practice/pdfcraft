@@ -25,6 +25,7 @@ fn widget_dict(page: ObjRef, rect: [f64; 4]) -> Dict {
 
 /// Add a field on `page` (0-based) in `rect` (user space). Returns its full name.
 pub fn add_field(doc: &mut Document, page: usize, rect: [f64; 4], kind: &NewField, name: Option<&str>) -> Result<String, FormError> {
+    crate::read::require_complete(doc)?;
     let pages = page_refs(doc);
     let page_ref = *pages.get(page).ok_or_else(|| FormError::Invalid(format!("page {} does not exist", page + 1)))?;
     let rect = [rect[0].min(rect[2]), rect[1].min(rect[3]), rect[0].max(rect[2]), rect[1].max(rect[3])];
@@ -189,12 +190,14 @@ pub fn add_field(doc: &mut Document, page: usize, rect: [f64; 4], kind: &NewFiel
 
 /// Delete a field: its widgets leave their pages and the field leaves the form.
 pub fn delete_field(doc: &mut Document, name: &str) -> Result<(), FormError> {
+    crate::read::require_complete(doc)?;
     let f = fields(doc).into_iter().find(|f| f.name == name).ok_or_else(|| FormError::NoSuchField(name.into()))?;
     delete_found_field(doc, f)
 }
 
 /// [`delete_field`] for the field object `obj`, when separate fields share one name.
 pub fn delete_field_object(doc: &mut Document, obj: ObjRef) -> Result<(), FormError> {
+    crate::read::require_complete(doc)?;
     let f = fields(doc).into_iter().find(|f| f.obj == obj).ok_or_else(|| FormError::NoSuchField(format!("{obj:?}")))?;
     delete_found_field(doc, f)
 }
@@ -205,6 +208,7 @@ pub fn delete_field_object(doc: &mut Document, obj: ObjRef) -> Result<(), FormEr
 /// whole. A per-widget `/Opt` entry goes with its widget, and a check box or radio group that was
 /// on through the deleted widget alone turns off.
 pub fn delete_widget(doc: &mut Document, name: &str, widget: usize) -> Result<(), FormError> {
+    crate::read::require_complete(doc)?;
     let f = fields(doc).into_iter().find(|f| f.name == name).ok_or_else(|| FormError::NoSuchField(name.into()))?;
     let Some(w) = f.widgets.get(widget).cloned() else {
         return invalid(format!("{name} has no widget {}", widget.saturating_add(1)));
@@ -348,6 +352,7 @@ pub(super) fn split_triggers(aa: &Dict) -> (Option<Dict>, Option<Dict>) {
 /// A field that is its own widget is first split into a field and a widget kid. Returns how
 /// many widgets were added (pages that already have one are skipped).
 pub fn duplicate_field(doc: &mut Document, name: &str, pages: &[usize]) -> Result<usize, FormError> {
+    crate::read::require_complete(doc)?;
     let f = fields(doc).into_iter().find(|f| f.name == name).ok_or_else(|| FormError::NoSuchField(name.into()))?;
     let model = f.widgets.first().cloned().ok_or_else(|| FormError::Invalid(format!("{name} has no widget")))?;
     let refs = page_refs(doc);

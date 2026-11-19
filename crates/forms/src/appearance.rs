@@ -764,6 +764,17 @@ fn draws(doc: &Document, f: &Field, wd: &Dict, text: &str) -> bool {
     enc.first_unencodable(text).is_none()
 }
 
+/// The first character of `values` that widget appearances of `f` would draw as `?` because no font
+/// of the field holds it ([`field_appearance_drawn`]), as setting `values` would draw them. `None`
+/// when every widget draws them whole, and for a password field, which shows `*`. Fork addition
+/// (see FORK.md): it lets a set be refused before anything is written.
+pub(crate) fn undrawable_char(doc: &Document, f: &Field, values: &[String]) -> Option<char> {
+    if f.has(flags::PASSWORD) {
+        return None;
+    }
+    f.widgets.iter().find_map(|w| field_appearance_drawn(doc, f, w, values, true).1)
+}
+
 /// Why text field `f` can't take `text`: it has Thai that a widget's font can't hold and this
 /// build can't draw (it has no Thai face, or the face lacks a character), which would come out
 /// as `?`. `None` for text it can draw, and for a password field, which shows `*`.
@@ -1011,7 +1022,7 @@ fn draw_lines(shown: &[(f64, f64, String)], size: f64, font_name: &str, font: Ob
 /// The mark is drawn in the colour of the widget's `/DA`, else of `f_da` (the field's): the
 /// Appearance tab's Text Color (#4261).
 /// The streams are added to `doc` as indirect objects (streams can't be direct objects).
-pub fn check_box_states(doc: &mut Document, w: &Widget, kind: FieldKind, on_name: &str, f_da: &str) -> Dict {
+pub(crate) fn check_box_states(doc: &mut Document, w: &Widget, kind: FieldKind, on_name: &str, f_da: &str) -> Dict {
     let wobj = doc.get(w.obj);
     let wd = wobj.as_dict().cloned().unwrap_or_default();
     let (page_w, page_h) = ((w.rect[2] - w.rect[0]).max(1.0), (w.rect[3] - w.rect[1]).max(1.0));

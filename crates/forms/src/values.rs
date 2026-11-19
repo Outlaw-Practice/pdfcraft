@@ -14,6 +14,7 @@ pub fn set_value(doc: &mut Document, name: &str, value: &FieldValue) -> Result<(
 
 /// [`set_value`], running the fields' JavaScript through `scripts`.
 pub fn set_value_with(doc: &mut Document, name: &str, value: &FieldValue, scripts: &mut dyn Scripts) -> Result<(), FormError> {
+    crate::read::require_complete(doc)?;
     let all = fields(doc);
     if all.is_empty() {
         return Err(FormError::NoForm);
@@ -31,6 +32,7 @@ pub fn set_value_with(doc: &mut Document, name: &str, value: &FieldValue, script
 /// Returns each value's result, in order. The outer `Err` is the recalculation failing, after
 /// which, as with [`set_value`], no value counts as filled (though each was written).
 pub fn set_values(doc: &mut Document, values: &[(String, FieldValue)]) -> Result<Vec<Result<(), FormError>>, FormError> {
+    crate::read::require_complete(doc)?;
     let mut scripts = NoScripts;
     let mut form = NamedFields::read(doc);
     // The field objects this batch wrote since the form was last read.
@@ -108,12 +110,36 @@ fn fill(doc: &mut Document, all: &[Field], named: &[usize], name: &str, value: &
     if f.read_only() || first.read_only() || radio_locked {
         return Err(FormError::ReadOnly(name.into()));
     }
+    // Fork addition: a field whose options or scripts the reading could not afford to read is not
+    // known well enough to write (a combo would refuse a valid choice or take free text, a Format
+    // or Validate script would be skipped). Refused before anything is written, for every field of
+    // the name.
+    for t in named.iter().filter_map(|&i| all.get(i)) {
+        let what = match (t.options_unread, t.scripts_unread) {
+            (true, true) => "options and scripts",
+            (true, false) => "options",
+            (false, true) => "scripts",
+            (false, false) => continue,
+        };
+        return Err(FormError::Unread { field: t.name.clone(), what });
+    }
+    let twins: Vec<&Field> = named.iter().filter_map(|&i| all.get(i)).filter(|t| t.obj != f.obj && t.kind == f.kind).collect();
+    // Fork addition: every field the value is copied to must be able to draw it, each with its own
+    // fonts and options, before the first write (validate, then mutate). `write_value` checks `f`.
+    if let Some(shown) = proposed_shown(f, value) {
+        for t in &twins {
+            if matches!(t.kind, FieldKind::Text | FieldKind::Combo)
+                && let Some(ch) = appearance::undrawable_char(doc, t, &shown)
+            {
+                return Err(FormError::Unrenderable { field: t.name.clone(), ch });
+            }
+        }
+    }
     write_value(doc, f, value, scripts)?;
     author::form_fonts_as_objects(doc, all)?;
     // Fields with the same fully qualified name are one field (§12.7.3.1). Writers that repeat a
     // name as separate field dictionaries, instead of widgets under one parent, get the value
     // the first one took after its scripts, without running them again.
-    let twins: Vec<&Field> = named.iter().filter_map(|&i| all.get(i)).filter(|t| t.obj != f.obj && t.kind == f.kind).collect();
     if !twins.is_empty() {
         let taken = fields(doc).into_iter().find(|x| x.obj == f.obj).map(|x| x.value).unwrap_or_default();
         for t in twins {
@@ -131,6 +157,23 @@ fn fill(doc: &mut Document, all: &[Field], named: &[usize], name: &str, value: &
         }
     }
     Ok(())
+}
+
+/// The text a text or combo field `f` would hold after `value` is set, as far as it can be known
+/// before the write (a script may change it): what a same-name twin is asked to draw. `None` for a
+/// value of another kind or a field no text is copied from.
+fn proposed_shown(f: &Field, value: &FieldValue) -> Option<Vec<String>> {
+    match (f.kind, value) {
+        (FieldKind::Text, FieldValue::Text(t)) => Some(vec![f.actions.keystroke(&f.name, t).unwrap_or_else(|_| t.clone())]),
+        (FieldKind::Combo, FieldValue::Text(t)) if !t.is_empty() => {
+            Some(vec![option_named(f, t).and_then(|i| f.options.get(i)).map_or_else(|| t.clone(), |(e, _)| e.clone())])
+        }
+        (FieldKind::Combo, FieldValue::Choice(v)) => {
+            Some(v.iter().map(|t| option_named(f, t).and_then(|i| f.options.get(i)).map_or_else(|| t.clone(), |(e, _)| e.clone())).collect())
+        }
+        (FieldKind::Combo, FieldValue::ChoiceIndices(v)) => Some(v.iter().filter_map(|&i| f.options.get(i)).map(|(e, _)| e.clone()).collect()),
+        _ => None,
+    }
 }
 
 /// Give `twin` the value `source` (a field and its options) holds: its `/V`, and a choice's `/I`
@@ -203,6 +246,7 @@ pub fn recalculate(doc: &mut Document) -> Result<usize, FormError> {
 
 /// [`recalculate`], running custom Calculate (and Format) scripts through `scripts`.
 pub fn recalculate_with(doc: &mut Document, scripts: &mut dyn Scripts) -> Result<usize, FormError> {
+    crate::read::require_complete(doc)?;
     recalculate_values(doc, scripts, None)
 }
 
@@ -212,12 +256,21 @@ fn recalculate_values(
     scripts: &mut dyn Scripts,
     mut deferred: Option<&mut std::collections::HashSet<ObjRef>>,
 ) -> Result<usize, FormError> {
-    let mut all = fields(doc);
+    let read = crate::read::fields_with_adopted(doc);
+    let mut all = read.items;
     if !all.iter().any(calc_order::is_calculated) {
         return Ok(0);
     }
     // By object: two fields can share a name in a malformed form, and each calculates.
     let order: Vec<ObjRef> = calc_order::run_order(doc, &all).0.into_iter().filter_map(|(i, _)| all.get(i)).map(|f| f.obj).collect();
+    // Fork addition: a calculation reads other fields' values, and a value the reading refused
+    // would count as empty in it, and so would a field the reading left out (its name or `/DA` did
+    // not fit the names budget), which a lookup cannot tell from one that does not exist. A left out
+    // field never reaches here (every public writer refuses on `Incomplete` first). With any value
+    // refused, nothing is calculated (the stored results stay).
+    if all.iter().any(|f| f.value_unread) {
+        return Ok(0);
+    }
     let mut changed = 0;
     for obj in order {
         if scripts.stopped() {
@@ -332,6 +385,11 @@ fn write_value_impl(doc: &mut Document, f: &Field, value: &FieldValue, scripts: 
             // Keystroke (on commit) and Validate, as Acrobat runs them before accepting a value.
             let t = &f.actions.keystroke(&f.name, t).map_err(FormError::Format)?;
             af::validate(&f.actions.validate, t).map_err(FormError::Invalid)?;
+            // Text no font of the field draws is refused too, before scripts or any write: `/V`
+            // would keep it while the appearance said `?`.
+            if !resetting && let Some(ch) = appearance::undrawable_char(doc, f, std::slice::from_ref(t)) {
+                return Err(FormError::Unrenderable { field: f.name.clone(), ch });
+            }
             let (t, refresh_field) = if resetting { (t.clone(), false) } else { scripting::accept(doc, f, t, scripts)? };
             let shadow = t.is_empty() && crate::author::ancestor_sets(doc, f.obj, b"V");
             doc.update_dict(f.obj, |d| {
@@ -406,7 +464,7 @@ fn write_value_impl(doc: &mut Document, f: &Field, value: &FieldValue, scripts: 
                 let opts: Vec<&str> = (0..f.widgets.len()).filter_map(|i| f.export_of(i)).collect();
                 return invalid(format!("{:?} has no option {c:?} (options: {})", f.name, opts.join(", ")));
             }
-            if choice.is_none() && f.has(flags::NO_TOGGLE_TO_OFF) && !f.value.is_empty() {
+            if choice.is_none() && f.has(flags::NO_TOGGLE_TO_OFF) && (!f.value.is_empty() || f.value_unread) {
                 return invalid(format!("{:?} must keep one option selected", f.name));
             }
             if radio_change_blocked(f, choice.as_deref(), None) {
@@ -468,6 +526,10 @@ fn write_value_impl(doc: &mut Document, f: &Field, value: &FieldValue, scripts: 
                         }
                     }
                 }
+            }
+            // The same refusal as a text field's: nothing is written for a value drawn as `?`.
+            if !resetting && f.kind == FieldKind::Combo && let Some(ch) = appearance::undrawable_char(doc, f, &exports) {
+                return Err(FormError::Unrenderable { field: f.name.clone(), ch });
             }
             // /I lists option indices in ascending order, each once; /V keeps the caller's order.
             picked.sort_unstable();
@@ -749,7 +811,8 @@ fn password_fields(doc: &Document) -> Vec<Field> {
         return Vec::new();
     }
     let on_widget = |f: &Field| f.widgets.iter().any(|w| w.obj != f.obj && doc.get(w.obj).as_dict().is_some_and(|d| d.get(b"V").is_some()));
-    let typed = |f: &Field| f.value.iter().any(|v| !v.is_empty()) && f.value.first() != f.default.first();
+    // A value the reading refused may be a typed password: it counts as typed (fail closed).
+    let typed = |f: &Field| f.value_unread || (f.value.iter().any(|v| !v.is_empty()) && f.value.first() != f.default.first());
     fields(doc).into_iter().filter(|f| f.kind == FieldKind::Text && f.has(flags::PASSWORD) && (typed(f) || on_widget(f))).collect()
 }
 
@@ -837,6 +900,7 @@ pub fn password_values(doc: &Document) -> Vec<(String, String)> {
 /// Put values from [`password_values`] back into the open document, in memory only. A field
 /// that is gone or read-only keeps what it has.
 pub fn restore_password_values(doc: &mut Document, values: &[(String, String)]) -> Result<(), FormError> {
+    crate::read::require_complete(doc)?;
     for (name, v) in values {
         match set_value(doc, name, &FieldValue::Text(v.clone())) {
             Ok(()) | Err(FormError::NoSuchField(_) | FormError::ReadOnly(_)) => {}
@@ -881,6 +945,7 @@ fn field_chain(doc: &Document, r: ObjRef) -> Vec<ObjRef> {
 /// password field gets an empty value of its own so it no longer inherits it. Returns how many
 /// fields were cleared.
 pub fn clear_password_values(doc: &mut Document) -> Result<usize, FormError> {
+    crate::read::require_complete(doc)?;
     let targets = password_fields(doc);
     if targets.is_empty() {
         return Ok(0);
@@ -926,27 +991,12 @@ pub fn clear_password_values(doc: &mut Document) -> Result<usize, FormError> {
     Ok(targets.len())
 }
 
-/// Whether `field`'s `key` (`/V` or `/DV`, its own or inherited) is a stream with data, which
-/// [`fields`] reads as empty once its value budget is spent.
-fn unread_stream(doc: &Document, field: ObjRef, key: &[u8]) -> bool {
-    let mut node = Some(field);
-    for _ in 0..64 {
-        let Some(r) = node else { break };
-        let obj = doc.get(r);
-        let Some(d) = obj.as_dict() else { break };
-        if let Some(value) = d.get(key) {
-            return matches!(&*doc.resolve(value), Object::Stream(s) if !s.raw.is_empty());
-        }
-        node = d.reference(b"Parent");
-    }
-    false
-}
-
 /// Whether this snapshot contains a known default, including a genuinely absent /DV.
-/// An unread nonempty default stream is unknown, not an instruction to clear the field.
+/// A default the reading refused (its value budget spent, any kind of value) is unknown, not an
+/// instruction to clear the field: [`Field::default_unread`] says so.
 /// Reuse this policy when exposing reset defaults to other execution layers.
-pub fn default_value_known(doc: &Document, field: &Field) -> bool {
-    !field.default.is_empty() || !unread_stream(doc, field.obj, b"DV")
+pub fn default_value_known(_doc: &Document, field: &Field) -> bool {
+    !field.default_unread
 }
 
 /// Acrobat's Clear form: every field (or the named ones) back to its default value.
@@ -971,6 +1021,7 @@ pub fn reset_with_formatting(
     scripts: &mut dyn Scripts,
     calculate_with_scripts: bool,
 ) -> Result<(usize, usize), FormError> {
+    crate::read::require_complete(doc)?;
     let all = fields(doc);
     if all.is_empty() {
         return Err(FormError::NoForm);
@@ -989,8 +1040,7 @@ pub fn reset_with_formatting(
         // A default the reading didn't decode (its budget spent) is unknown, not empty: clearing
         // the field to nothing would lose the value it should go back to. A value it didn't decode
         // isn't known to be the default, so it is reset.
-        let unread = |key: &[u8], read: &[String]| read.is_empty() && unread_stream(doc, f.obj, key);
-        if !default_value_known(doc, f) || (f.value == f.default && !unread(b"V", &f.value)) {
+        if !default_value_known(doc, f) || (f.value == f.default && !f.value_unread) {
             continue;
         }
         let v = match f.kind {

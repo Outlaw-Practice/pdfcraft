@@ -6,7 +6,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 
 use pdfcraft_cos::{Document, ObjRef, Object};
 
-use crate::{Field, FormError, acroform, fields};
+use crate::{Field, FormError, acroform};
 
 /// At most this many reads between calculated fields are checked. A group name stands for every
 /// field under it, so a form could otherwise make a check build billions of them.
@@ -335,7 +335,10 @@ fn fixed_order(links: &[Vec<usize>], component: &[usize]) -> Vec<usize> {
 /// both: a repeated name stands for the next of them in the current order, so the current order
 /// sets back unchanged.
 pub fn set_calculation_order(doc: &mut Document, names: &[String]) -> Result<(), FormError> {
-    let all = fields(doc);
+    // Fork addition: `/CO` is written afresh from the fields read, so a reading that left fields
+    // out (the names budget) would drop their calculations from the order.
+    crate::read::require_complete(doc)?;
+    let all = crate::read::fields_with_adopted(doc).items;
     let (run, _) = run_order(doc, &all);
     let mut by_name: HashMap<&str, VecDeque<usize>> = HashMap::with_capacity(run.len());
     for &(i, _) in &run {

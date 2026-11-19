@@ -26,6 +26,11 @@ pub fn with_field_appearances_cached(doc: &Document, cache: &mut FieldAppearance
     let all = need_appearances(doc);
     let mut copy: Option<Document> = None;
     for f in fields(doc) {
+        // Fork addition: a value the reading refused is not an empty value; the field keeps the
+        // appearance it has rather than being drawn blank.
+        if f.value_unread {
+            continue;
+        }
         for w in &f.widgets {
             let widget = doc.get(w.obj);
             let normal = widget
