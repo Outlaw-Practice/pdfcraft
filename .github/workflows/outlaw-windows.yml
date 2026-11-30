@@ -1,0 +1,87 @@
+name: Outlaw Windows build
+
+# Unsigned Windows x64 build of an Outlaw patch branch (margaglione-v*), for firms on Windows.
+# Runs only on push to those branches in the Outlaw-Practice fork. Nothing is signed or released:
+# the MSI and portable zip are uploaded as workflow artifacts, renamed with the build label so they
+# cannot be mistaken for upstream's release. The interface is English only (no craft-i18n
+# catalogs), as for the firms' macOS build.
+on:
+  push:
+    branches: ["margaglione-v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: outlaw-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-x64:
+    if: github.repository == 'Outlaw-Practice/pdfcraft'
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      PDFCRAFT_BUILD_LABEL: outlaw.1
+      CRAFT_FONTS_REQUIRED: "1"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Read the craft-fonts pin
+        id: pin
+        shell: pwsh
+        run: |
+          $line = Select-String -Path .github/workflows/release.yml -Pattern '^\s*craft-fonts-ref:\s*([0-9a-f]{40})\s*$' | Select-Object -First 1
+          if (-not $line) { throw 'no craft-fonts-ref commit in release.yml' }
+          "ref=$($line.Matches[0].Groups[1].Value)" >> $env:GITHUB_OUTPUT
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: storytold/craft-fonts
+          ref: ${{ steps.pin.outputs.ref }}
+          path: craft-fonts
+          persist-credentials: false
+      - name: Rust toolchain
+        shell: pwsh
+        run: |
+          rustup show active-toolchain
+          rustup target add x86_64-pc-windows-msvc
+      - name: WiX v5
+        shell: pwsh
+        run: |
+          $tools = Join-Path $env:RUNNER_TEMP 'wix-tools'
+          dotnet tool install --tool-path $tools wix --version 5.0.2
+          if ($LASTEXITCODE -ne 0) { throw 'WiX installation failed.' }
+          & (Join-Path $tools 'wix.exe') --version
+          if ($LASTEXITCODE -ne 0) { throw 'wix --version failed.' }
+          $tools >> $env:GITHUB_PATH
+      - name: Build and package (unsigned)
+        shell: pwsh
+        run: |
+          $env:CRAFT_FONTS_DIR = (Resolve-Path craft-fonts).Path
+          $env:PDFCRAFT_BUILD_SHA = (git rev-parse --short=12 HEAD)
+          pwsh packaging/windows/package.ps1 -Arch x64
+          if ($LASTEXITCODE -ne 0) { throw "package.ps1 failed with exit code $LASTEXITCODE" }
+      - name: Label, rename and record checksums
+        shell: pwsh
+        run: |
+          $version = (& target/windows-package/x64/pdfcraft-cli.exe --version | Out-String).Trim()
+          $out = 'dist/outlaw'
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          foreach ($f in Get-ChildItem dist/release -File | Where-Object { $_.Extension -in '.msi', '.zip' }) {
+            $name = $f.Name -replace '^pdfcraft-([^-]+)-', "pdfcraft-`$1-$env:PDFCRAFT_BUILD_LABEL-"
+            Copy-Item $f.FullName (Join-Path $out $name)
+          }
+          $files = @(Get-ChildItem $out -File)
+          if ($files.Count -ne 2) { throw "expected an MSI and a zip, found $($files.Count) files" }
+          "### PdfCraft Windows x64 (unsigned)`n`n``pdfcraft-cli --version``: $version`n" >> $env:GITHUB_STEP_SUMMARY
+          foreach ($f in $files) { "- ``$($f.Name)``  SHA-256 ``$((Get-FileHash $f.FullName -Algorithm SHA256).Hash)``" >> $env:GITHUB_STEP_SUMMARY }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pdfcraft-windows-x64-${{ github.sha }}
+          path: dist/outlaw/*
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 90
